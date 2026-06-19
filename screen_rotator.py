@@ -125,14 +125,53 @@ def get_current_rotation(display):
         pass
     return "normal"
 
+def get_base_resolution(display):
+    """Find the base (unrotated) scaled resolution width and height of the display."""
+    try:
+        output = subprocess.check_output(["xrandr"], text=True)
+        current_size = None
+        current_rot = "normal"
+        for line in output.splitlines():
+            if line.startswith(display) and "connected" in line:
+                match = re.search(r"(\d+)x(\d+)\+\d+\+\d+", line)
+                if match:
+                    current_size = (int(match.group(1)), int(match.group(2)))
+                clean_line = re.sub(r"\(.*?\)", "", line)
+                words = clean_line.split()
+                for rot in ["right", "left", "inverted"]:
+                    if rot in words:
+                        current_rot = rot
+                        break
+                break
+        if current_size:
+            w, h = current_size
+            if current_rot in ["right", "left"]:
+                return h, w
+            else:
+                return w, h
+    except Exception:
+        pass
+    return None
+
 def apply_rotation(display, touchscreen_ids, rotation):
     """Apply display rotation and input coordinate transformations."""
     if rotation not in MATRICES:
         return False, f"Invalid rotation state: {rotation}"
 
-    # 1. Rotate the display
+    # 1. Rotate the display (handling display scaling via --scale-from)
     try:
-        subprocess.run(["xrandr", "--output", display, "--rotate", rotation], check=True)
+        base_res = get_base_resolution(display)
+        if base_res:
+            w, h = base_res
+            scale_size = f"{h}x{w}" if rotation in ["right", "left"] else f"{w}x{h}"
+            subprocess.run([
+                "xrandr", "--output", display,
+                "--rotate", rotation,
+                "--scale-from", scale_size
+            ], check=True)
+        else:
+            # Fallback to standard rotation if resolution couldn't be parsed
+            subprocess.run(["xrandr", "--output", display, "--rotate", rotation], check=True)
     except subprocess.CalledProcessError as e:
         return False, f"xrandr display rotation failed: {e}"
 
