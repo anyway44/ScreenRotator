@@ -192,6 +192,10 @@ def get_sensor_orientation(dev_path):
         with open(os.path.join(dev_path, "in_accel_y_raw"), "r") as fy:
             y_raw = int(fy.read().strip())
         
+        # Threshold: if lying too flat, ignore readings to prevent noise-induced rotation loops
+        if abs(x_raw) < 250000 and abs(y_raw) < 250000:
+            return None
+        
         # VK164T Gravity Mapping:
         # abs(y) > abs(x) => normal (if y < 0) or inverted (if y > 0)
         # abs(x) >= abs(y) => right (if x > 0) or left (if x < 0)
@@ -309,6 +313,10 @@ if TK_AVAILABLE:
             
             # Start auto rotate loop if enabled
             if self.auto_rotate_var.get() and self.accel_dev_path:
+                self.btn_up.configure(state="disabled")
+                self.btn_right.configure(state="disabled")
+                self.btn_down.configure(state="disabled")
+                self.btn_left.configure(state="disabled")
                 self.root.after(1000, self.check_auto_rotate_loop)
 
         def toggle_settings(self):
@@ -400,11 +408,25 @@ if TK_AVAILABLE:
                     self.save_current_settings()
                     messagebox.showerror("Error", "No accelerometer detected on this system.")
                     return
+                
+                # Disable manual buttons to prevent conflicts
+                self.btn_up.configure(state="disabled")
+                self.btn_right.configure(state="disabled")
+                self.btn_down.configure(state="disabled")
+                self.btn_left.configure(state="disabled")
+                
                 self.last_sensor_orientation = None
                 self.sensor_stable_count = 0
                 self.status_var.set("Auto Rotate: Enabled")
                 self.check_auto_rotate_loop()
             else:
+                # Enable manual buttons
+                self.btn_up.configure(state="normal")
+                self.btn_right.configure(state="normal")
+                self.btn_down.configure(state="normal")
+                self.btn_left.configure(state="normal")
+                # Restore button highlighting
+                self.update_current_rotation_indicator()
                 self.status_var.set("Auto Rotate: Disabled")
 
         def check_auto_rotate_loop(self):
@@ -428,6 +450,8 @@ if TK_AVAILABLE:
                                 self.status_var.set(msg)
                                 if success:
                                     self.update_current_rotation_indicator(orient)
+                                # Reset stability counter after rotation to prevent rapid re-triggering
+                                self.sensor_stable_count = 0
             self.root.after(1000, self.check_auto_rotate_loop)
 
         def rotate(self, rotation):
@@ -552,6 +576,8 @@ def main():
                             if current_rot != orient:
                                 success, msg = apply_rotation(display, ts_ids, orient)
                                 print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
+                                # Reset stability to prevent rapid repeated triggers
+                                stable_count = 0
                 time.sleep(1)
         except KeyboardInterrupt:
             print("\nAutomatic screen rotation stopped.")
