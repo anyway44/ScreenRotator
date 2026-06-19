@@ -202,7 +202,7 @@ def get_sensor_orientation(dev_path):
         if abs(y_raw) > abs(x_raw):
             return "normal" if y_raw < 0 else "inverted"
         else:
-            return "right" if x_raw > 0 else "left"
+            return "left" if x_raw > 0 else "right"
     except Exception:
         return None
 
