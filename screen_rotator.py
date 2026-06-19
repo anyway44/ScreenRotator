@@ -5,6 +5,7 @@ import re
 import json
 import subprocess
 import argparse
+import time
 
 # Check if tkinter is available
 try:
@@ -163,6 +164,44 @@ def rotate_next(display, touchscreen_ids):
         next_rot = "normal"
     return apply_rotation(display, touchscreen_ids, next_rot)
 
+def find_accelerometer():
+    """Dynamically locate the accelerometer IIO device."""
+    base_path = "/sys/bus/iio/devices"
+    if not os.path.exists(base_path):
+        return None
+    for item in os.listdir(base_path):
+        if not item.startswith("iio:device"):
+            continue
+        device_path = os.path.join(base_path, item)
+        name_file = os.path.join(device_path, "name")
+        if os.path.exists(name_file):
+            try:
+                with open(name_file, "r") as f:
+                    name = f.read().strip()
+                if "accel" in name:
+                    return device_path
+            except Exception:
+                pass
+    return None
+
+def get_sensor_orientation(dev_path):
+    """Read raw values and determine screen orientation based on gravity."""
+    try:
+        with open(os.path.join(dev_path, "in_accel_x_raw"), "r") as fx:
+            x_raw = int(fx.read().strip())
+        with open(os.path.join(dev_path, "in_accel_y_raw"), "r") as fy:
+            y_raw = int(fy.read().strip())
+        
+        # VK164T Gravity Mapping:
+        # abs(y) > abs(x) => normal (if y < 0) or inverted (if y > 0)
+        # abs(x) >= abs(y) => right (if x > 0) or left (if x < 0)
+        if abs(y_raw) > abs(x_raw):
+            return "normal" if y_raw < 0 else "inverted"
+        else:
+            return "right" if x_raw > 0 else "left"
+    except Exception:
+        return None
+
 
 if TK_AVAILABLE:
     class ScreenRotatorApp:
@@ -216,6 +255,16 @@ if TK_AVAILABLE:
                                       command=lambda: self.rotate("inverted"))
             self.btn_down.grid(row=2, column=1, padx=5, pady=5)
             
+            # Auto Rotate Checkbutton
+            self.auto_rotate_var = tk.BooleanVar(value=self.config.get("auto_rotate", False))
+            self.auto_rotate_cb = tk.Checkbutton(
+                root, text="Auto Rotate (自動回転)", variable=self.auto_rotate_var, font=("Helvetica", 10),
+                bg=BG_COLOR, fg=FG_COLOR, selectcolor=BG_COLOR,
+                activebackground=BG_COLOR, activeforeground=FG_COLOR,
+                command=self.toggle_auto_rotate
+            )
+            self.auto_rotate_cb.pack(pady=5)
+
             # Settings Toggle Button
             self.settings_visible = False
             self.settings_btn = tk.Button(root, text="⚙ Settings", font=("Helvetica", 10), bg=BG_COLOR, fg=ACCENT_COLOR,
@@ -248,10 +297,19 @@ if TK_AVAILABLE:
             self.status_bar = tk.Label(root, textvariable=self.status_var, font=("Helvetica", 9), bg="#141417", fg="#888888", anchor="w", padx=10)
             self.status_bar.pack(fill="x", side="bottom", ipady=3)
             
+            # Initialize sensor tracking
+            self.accel_dev_path = find_accelerometer()
+            self.last_sensor_orientation = None
+            self.sensor_stable_count = 0
+            
             # Initialize lists and check current state
             self.refresh_devices()
             self.apply_config_selections()
             self.update_current_rotation_indicator()
+            
+            # Start auto rotate loop if enabled
+            if self.auto_rotate_var.get() and self.accel_dev_path:
+                self.root.after(1000, self.check_auto_rotate_loop)
 
         def toggle_settings(self):
             if self.settings_visible:
@@ -328,7 +386,49 @@ if TK_AVAILABLE:
         def save_current_settings(self):
             self.config["display"] = self.display_var.get()
             self.config["touchscreens"] = self.get_selected_touchscreens()
+            self.config["auto_rotate"] = self.auto_rotate_var.get()
             save_config(self.config)
+
+        def toggle_auto_rotate(self):
+            self.save_current_settings()
+            if self.auto_rotate_var.get():
+                if not self.accel_dev_path:
+                    self.accel_dev_path = find_accelerometer()
+                if not self.accel_dev_path:
+                    self.status_var.set("Error: Accelerometer not found.")
+                    self.auto_rotate_var.set(False)
+                    self.save_current_settings()
+                    messagebox.showerror("Error", "No accelerometer detected on this system.")
+                    return
+                self.last_sensor_orientation = None
+                self.sensor_stable_count = 0
+                self.status_var.set("Auto Rotate: Enabled")
+                self.check_auto_rotate_loop()
+            else:
+                self.status_var.set("Auto Rotate: Disabled")
+
+        def check_auto_rotate_loop(self):
+            if not self.auto_rotate_var.get() or not self.accel_dev_path:
+                return
+            orient = get_sensor_orientation(self.accel_dev_path)
+            if orient:
+                if orient != getattr(self, "last_sensor_orientation", None):
+                    self.last_sensor_orientation = orient
+                    self.sensor_stable_count = 0
+                else:
+                    self.sensor_stable_count = getattr(self, "sensor_stable_count", 0) + 1
+                    if self.sensor_stable_count >= 2:
+                        display = self.display_var.get()
+                        if display:
+                            current_rot = get_current_rotation(display)
+                            if current_rot != orient:
+                                ts_names = self.get_selected_touchscreens()
+                                ts_ids = get_ids_by_names(ts_names)
+                                success, msg = apply_rotation(display, ts_ids, orient)
+                                self.status_var.set(msg)
+                                if success:
+                                    self.update_current_rotation_indicator(orient)
+            self.root.after(1000, self.check_auto_rotate_loop)
 
         def rotate(self, rotation):
             display = self.display_var.get()
@@ -376,6 +476,7 @@ def main():
     parser = argparse.ArgumentParser(description="X11 Display and Touchscreen Rotation Utility")
     parser.add_argument("--rotate", choices=["normal", "right", "inverted", "left", "next"], help="Rotate display and touch input")
     parser.add_argument("--list", action="store_true", help="List detected display outputs and pointer devices")
+    parser.add_argument("--auto", action="store_true", help="Start background automatic screen rotation")
     parser.add_argument("--gui", action="store_true", help="Launch the graphical interface (default)")
     args = parser.parse_args()
 
@@ -399,7 +500,64 @@ def main():
             print(f"- {p['name']} (ID: {p['id']}) {ts_str}")
         sys.exit(0)
 
-    # 3. CLI Rotation mode
+    # 3. CLI Auto mode
+    if args.auto:
+        accel_path = find_accelerometer()
+        if not accel_path:
+            print("Error: No accelerometer sensor detected.", file=sys.stderr)
+            sys.exit(1)
+            
+        config = load_config()
+        display = config.get("display")
+        ts_names = config.get("touchscreens", [])
+
+        # Auto-detect if config is empty
+        if not display:
+            displays = get_displays()
+            if displays:
+                display = displays[0]
+                config["display"] = display
+            else:
+                print("Error: No displays detected via xrandr.", file=sys.stderr)
+                sys.exit(1)
+
+        if not ts_names:
+            pointers = get_pointers()
+            for p in pointers:
+                name_lower = p["name"].lower()
+                if any(kw in name_lower for kw in TOUCHSCREEN_KEYWORDS) and "mouse" not in name_lower and "touchpad" not in name_lower:
+                    ts_names.append(p["name"])
+            config["touchscreens"] = ts_names
+
+        save_config(config)
+        
+        print(f"Starting automatic screen rotation for display '{display}'...")
+        print("Sensor: accel_3d. Press Ctrl+C to exit.")
+        
+        last_orientation = None
+        stable_count = 0
+        
+        try:
+            while True:
+                ts_ids = get_ids_by_names(ts_names)
+                orient = get_sensor_orientation(accel_path)
+                if orient:
+                    if orient != last_orientation:
+                        last_orientation = orient
+                        stable_count = 0
+                    else:
+                        stable_count += 1
+                        if stable_count >= 2:
+                            current_rot = get_current_rotation(display)
+                            if current_rot != orient:
+                                success, msg = apply_rotation(display, ts_ids, orient)
+                                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
+                time.sleep(1)
+        except KeyboardInterrupt:
+            print("\nAutomatic screen rotation stopped.")
+            sys.exit(0)
+
+    # 4. CLI Rotation mode
     if args.rotate:
         config = load_config()
         display = config.get("display")
@@ -438,7 +596,7 @@ def main():
             print(f"Error: {msg}", file=sys.stderr)
             sys.exit(1)
 
-    # 4. GUI mode
+    # 5. GUI mode
     if not TK_AVAILABLE:
         print("Error: The 'tkinter' python module is not installed.", file=sys.stderr)
         print("Please install python3-tk (e.g., 'sudo apt install python3-tk') to run the GUI.", file=sys.stderr)
