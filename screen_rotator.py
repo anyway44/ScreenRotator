@@ -153,14 +153,15 @@ def get_base_resolution(display):
         pass
     return None
 
-def apply_rotation(display, touchscreen_ids, rotation):
+def apply_rotation(display, touchscreen_ids, rotation, base_res=None):
     """Apply display rotation and input coordinate transformations."""
     if rotation not in MATRICES:
         return False, f"Invalid rotation state: {rotation}"
 
     # 1. Rotate the display (handling display scaling via --scale-from)
     try:
-        base_res = get_base_resolution(display)
+        if not base_res:
+            base_res = get_base_resolution(display)
         if base_res:
             w, h = base_res
             scale_size = f"{h}x{w}" if rotation in ["right", "left"] else f"{w}x{h}"
@@ -192,7 +193,7 @@ def apply_rotation(display, touchscreen_ids, rotation):
         return False, "; ".join(errors)
     return True, f"Rotated display '{display}' to {rotation}."
 
-def rotate_next(display, touchscreen_ids):
+def rotate_next(display, touchscreen_ids, base_res=None):
     """Rotate to the next orientation clockwise."""
     current = get_current_rotation(display)
     rotations = ["normal", "right", "inverted", "left"]
@@ -201,7 +202,7 @@ def rotate_next(display, touchscreen_ids):
         next_rot = rotations[(idx + 1) % 4]
     except ValueError:
         next_rot = "normal"
-    return apply_rotation(display, touchscreen_ids, next_rot)
+    return apply_rotation(display, touchscreen_ids, next_rot, base_res)
 
 def find_accelerometer():
     """Dynamically locate the accelerometer IIO device."""
@@ -348,6 +349,11 @@ if TK_AVAILABLE:
             # Initialize lists and check current state
             self.refresh_devices()
             self.apply_config_selections()
+            
+            # Fetch base resolution once at startup to prevent race conditions during rotation
+            display = self.display_var.get()
+            self.base_res = get_base_resolution(display) if display else None
+            
             self.update_current_rotation_indicator()
             
             # Start auto rotate loop if enabled
@@ -485,7 +491,7 @@ if TK_AVAILABLE:
                             if current_rot != orient:
                                 ts_names = self.get_selected_touchscreens()
                                 ts_ids = get_ids_by_names(ts_names)
-                                success, msg = apply_rotation(display, ts_ids, orient)
+                                success, msg = apply_rotation(display, ts_ids, orient, getattr(self, "base_res", None))
                                 self.status_var.set(msg)
                                 if success:
                                     self.update_current_rotation_indicator(orient)
@@ -505,7 +511,7 @@ if TK_AVAILABLE:
             # Save settings automatically on rotation
             self.save_current_settings()
             
-            success, msg = apply_rotation(display, ts_ids, rotation)
+            success, msg = apply_rotation(display, ts_ids, rotation, getattr(self, "base_res", None))
             self.status_var.set(msg)
             
             if success:
@@ -599,6 +605,7 @@ def main():
         
         last_orientation = None
         stable_count = 0
+        base_res = get_base_resolution(display)
         
         try:
             while True:
@@ -613,7 +620,7 @@ def main():
                         if stable_count >= 2:
                             current_rot = get_current_rotation(display)
                             if current_rot != orient:
-                                success, msg = apply_rotation(display, ts_ids, orient)
+                                success, msg = apply_rotation(display, ts_ids, orient, base_res)
                                 print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
                                 # Reset stability to prevent rapid repeated triggers
                                 stable_count = 0
@@ -648,11 +655,12 @@ def main():
 
         save_config(config)
         ts_ids = get_ids_by_names(ts_names)
+        base_res = get_base_resolution(display)
 
         if args.rotate == "next":
-            success, msg = rotate_next(display, ts_ids)
+            success, msg = rotate_next(display, ts_ids, base_res)
         else:
-            success, msg = apply_rotation(display, ts_ids, args.rotate)
+            success, msg = apply_rotation(display, ts_ids, args.rotate, base_res)
 
         if success:
             print(msg)
