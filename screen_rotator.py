@@ -20,6 +20,16 @@ except ImportError:
 CONFIG_DIR = os.path.expanduser("~/.config/screen-rotator")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 
+# Check for Wayland session
+IS_WAYLAND = (os.environ.get("XDG_SESSION_TYPE") == "wayland" or "WAYLAND_DISPLAY" in os.environ)
+HAS_KSCREEN_DOCTOR = False
+if IS_WAYLAND:
+    try:
+        subprocess.run(["which", "kscreen-doctor"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        HAS_KSCREEN_DOCTOR = True
+    except Exception:
+        pass
+
 # Rotation matrices for xinput Coordinate Transformation Matrix
 MATRICES = {
     "normal": "1 0 0 0 1 0 0 0 1",
@@ -64,7 +74,23 @@ def save_config(config_data):
         print(f"Error saving config: {e}", file=sys.stderr)
 
 def get_displays():
-    """Extract active connected display names from xrandr."""
+    """Extract active connected display names from xrandr or kscreen-doctor."""
+    if IS_WAYLAND and HAS_KSCREEN_DOCTOR:
+        try:
+            output = subprocess.check_output(["kscreen-doctor", "-o"], text=True)
+            output = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', output)
+            displays = []
+            for line in output.splitlines():
+                if "Output:" in line:
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        displays.append(parts[2])
+            if displays:
+                return displays
+        except Exception:
+            pass
+
+    # Fallback to xrandr
     try:
         output = subprocess.check_output(["xrandr"], text=True)
         displays = []
@@ -108,8 +134,39 @@ def get_ids_by_names(names):
                 ids.append(p["id"])
     return ids
 
+def get_current_rotation_wayland(display):
+    """Find the current rotation state from kscreen-doctor."""
+    try:
+        output = subprocess.check_output(["kscreen-doctor", "-o"], text=True)
+        output = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', output)
+        sections = output.split("Output: ")
+        for sec in sections:
+            lines = sec.splitlines()
+            if not lines:
+                continue
+            first_line = lines[0]
+            if display in first_line:
+                for line in lines:
+                    if "Rotation:" in line:
+                        rot_val = line.split("Rotation:")[1].strip()
+                        if rot_val == "1" or rot_val.lower() == "none" or rot_val.lower() == "normal":
+                            return "normal"
+                        elif rot_val == "2" or rot_val.lower() == "left":
+                            return "left"
+                        elif rot_val == "4" or rot_val.lower() == "inverted":
+                            return "inverted"
+                        elif rot_val == "8" or rot_val.lower() == "right":
+                            return "right"
+    except Exception:
+        pass
+    return "normal"
+
 def get_current_rotation(display):
-    """Find the current rotation state of the active display from xrandr."""
+    """Find the current rotation state of the active display."""
+    if IS_WAYLAND and HAS_KSCREEN_DOCTOR:
+        return get_current_rotation_wayland(display)
+
+    # Fallback to xrandr
     try:
         output = subprocess.check_output(["xrandr", "--query"], text=True)
         for line in output.splitlines():
@@ -151,10 +208,30 @@ def get_current_scale(display):
         print(f"Error getting scale: {e}", file=sys.stderr)
     return 1.0
 
+def apply_rotation_wayland(display, rotation):
+    """Rotate display via kscreen-doctor (Wayland/KDE). Touch orientation is handled by KWin."""
+    rot_map = {
+        "normal": "none",
+        "right": "right",
+        "inverted": "inverted",
+        "left": "left"
+    }
+    rot_str = rot_map.get(rotation, "none")
+    try:
+        subprocess.run([
+            "kscreen-doctor", f"output.{display}.rotation.{rot_str}"
+        ], check=True)
+        return True, f"Rotated display '{display}' to {rotation} via kscreen-doctor (Wayland)."
+    except subprocess.CalledProcessError as e:
+        return False, f"kscreen-doctor failed: {e}"
+
 def apply_rotation(display, touchscreen_ids, rotation):
     """Apply display rotation and input coordinate transformations."""
     if rotation not in MATRICES:
         return False, f"Invalid rotation state: {rotation}"
+
+    if IS_WAYLAND and HAS_KSCREEN_DOCTOR:
+        return apply_rotation_wayland(display, rotation)
 
     # Get current scaling factor dynamically to prevent aspect ratio distortion
     scale_val = get_current_scale(display)
@@ -219,24 +296,45 @@ def find_accelerometer():
     return None
 
 def get_sensor_orientation(dev_path):
-    """Read raw values and determine screen orientation based on gravity."""
+    """Read raw values, apply scale, and determine screen orientation based on gravity (m/s^2)."""
     try:
         with open(os.path.join(dev_path, "in_accel_x_raw"), "r") as fx:
             x_raw = int(fx.read().strip())
         with open(os.path.join(dev_path, "in_accel_y_raw"), "r") as fy:
             y_raw = int(fy.read().strip())
         
-        # Threshold: if lying too flat, ignore readings to prevent noise-induced rotation loops
-        if abs(x_raw) < 250000 and abs(y_raw) < 250000:
+        # Read scale if available to convert raw to m/s^2 (typically 1G ≈ 9.8)
+        scale = 1.0
+        scale_file = os.path.join(dev_path, "in_accel_scale")
+        if os.path.exists(scale_file):
+            try:
+                with open(scale_file, "r") as fs:
+                    scale = float(fs.read().strip())
+            except Exception:
+                pass
+
+        # Apply scaling
+        x_val = x_raw * scale
+        y_val = y_raw * scale
+
+        # Threshold: if lying too flat, ignore readings to prevent noise-induced rotation loops.
+        # A physical threshold of 2.5 m/s^2 (approx 0.25G) is equivalent to the 250000 threshold on VK164T (scale ~0.0000098).
+        # We also check if we need to fallback to raw-like threshold if scale is 1.0 but values are huge (to preserve compatibility).
+        threshold = 2.5
+        if scale == 1.0 and (abs(x_val) > 10000 or abs(y_val) > 10000):
+            # Scale is 1.0 but raw values are extremely large (legacy sensors without scale file or scale=1.0 with raw values)
+            threshold = 250000.0
+
+        if abs(x_val) < threshold and abs(y_val) < threshold:
             return None
-        
-        # VK164T Gravity Mapping:
+
+        # VK164T Gravity Mapping (and most standard accelerators):
         # abs(y) > abs(x) => normal (if y < 0) or inverted (if y > 0)
-        # abs(x) >= abs(y) => right (if x > 0) or left (if x < 0)
-        if abs(y_raw) > abs(x_raw):
-            return "normal" if y_raw < 0 else "inverted"
+        # abs(x) >= abs(y) => left (if x > 0) or right (if x < 0)
+        if abs(y_val) > abs(x_val):
+            return "normal" if y_val < 0 else "inverted"
         else:
-            return "left" if x_raw > 0 else "right"
+            return "left" if x_val > 0 else "right"
     except Exception:
         return None
 
@@ -536,11 +634,68 @@ def main():
     parser.add_argument("--list", action="store_true", help="List detected display outputs and pointer devices")
     parser.add_argument("--auto", action="store_true", help="Start background automatic screen rotation")
     parser.add_argument("--gui", action="store_true", help="Launch the graphical interface (default)")
+    parser.add_argument("--test-sensor", action="store_true", help="Continuously output raw sensor values and estimated orientation for testing")
     args = parser.parse_args()
 
-    # 1. Ensure DISPLAY environment variable is present (for CLI and GUI)
-    if not os.environ.get("DISPLAY"):
-        print("Error: X11 DISPLAY is not set. This utility must run inside an X11 session.", file=sys.stderr)
+    # 1. Test Sensor Mode (does not require X11 DISPLAY)
+    if args.test_sensor:
+        accel_path = find_accelerometer()
+        if not accel_path:
+            print("Error: No accelerometer sensor detected.", file=sys.stderr)
+            sys.exit(1)
+        print(f"Detected accelerometer path: {accel_path}")
+        try:
+            with open(os.path.join(accel_path, "name"), "r") as f:
+                print(f"Sensor Name: {f.read().strip()}")
+        except Exception:
+            pass
+        
+        # Read scale
+        scale = 1.0
+        scale_file = os.path.join(accel_path, "in_accel_scale")
+        if os.path.exists(scale_file):
+            try:
+                with open(scale_file, "r") as f:
+                    scale = float(f.read().strip())
+            except Exception:
+                pass
+        print(f"Sensor Scale: {scale}")
+        print("Starting real-time sensor monitor. Press Ctrl+C to stop.\n")
+        print(f"{'Time':<19} | {'Raw (X, Y, Z)':<20} | {'Physical (X, Y, Z) m/s²':<28} | Estimated Orientation")
+        print("-" * 80)
+        try:
+            while True:
+                try:
+                    with open(os.path.join(accel_path, "in_accel_x_raw"), "r") as fx:
+                        x_raw = int(fx.read().strip())
+                    with open(os.path.join(accel_path, "in_accel_y_raw"), "r") as fy:
+                        y_raw = int(fy.read().strip())
+                    with open(os.path.join(accel_path, "in_accel_z_raw"), "r") as fz:
+                        z_raw = int(fz.read().strip())
+                except Exception as e:
+                    print(f"Error reading sensor: {e}", file=sys.stderr)
+                    time.sleep(1)
+                    continue
+                
+                x_phys = x_raw * scale
+                y_phys = y_raw * scale
+                z_phys = z_raw * scale
+                
+                orient = get_sensor_orientation(accel_path)
+                orient_str = orient if orient else "None (too flat)"
+                
+                raw_str = f"{x_raw}, {y_raw}, {z_raw}"
+                phys_str = f"{x_phys:+.3f}, {y_phys:+.3f}, {z_phys:+.3f}"
+                t_str = time.strftime('%Y-%m-%d %H:%M:%S')
+                print(f"{t_str} | {raw_str:<20} | {phys_str:<28} | {orient_str}")
+                time.sleep(1)
+        except KeyboardInterrupt:
+            print("\nSensor monitoring stopped.")
+            sys.exit(0)
+
+    # 2. Ensure DISPLAY or WAYLAND_DISPLAY environment variable is present (for CLI and GUI)
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        print("Error: Neither X11 DISPLAY nor WAYLAND_DISPLAY is set. This utility must run inside a desktop session.", file=sys.stderr)
         sys.exit(1)
 
     # 2. List mode

@@ -1,12 +1,17 @@
 # Screen Rotator (画面回転ユーティリティ)
 
-X11環境のLinuxタブレット（antiX, MX Linux, Q4OS, CachyOSなど）で、画面の表示方向（`xrandr`）とタッチスクリーンの入力座標（`xinput`の座標変換行列）を連動して回転させるための軽量Pythonユーティリティです。
+X11環境（`xrandr` / `xinput`）およびWayland環境（KDE Plasma `kscreen-doctor`）のLinuxタブレット（antiX, MX Linux, Q4OS, CachyOSなど）で、画面の表示方向とタッチスクリーンの入力座標を連動して回転させるための軽量Pythonユーティリティです。
 
 ## 特徴
-1. **連動回転**: 画面を回転させた際に、タッチパネルのタッチ位置がずれないように追従させます。
-2. **GUI・CLI両対応**: タッチで操作できるシンプルな画面と、物理ボタンやショートカットキーに割り当てて画面をトグル回転できるコマンドラインインターフェースを搭載しています。
-3. **デバイス自動検出 & 手動設定**: 主要なタッチスクリーンデバイス（Wacom, Goodix, Elan等）を自動検出し、Settingsからカスタム選択も可能です。設定は `~/.config/screen-rotator/config.json` に保存されます。
+1. **ハイブリッド環境対応 (X11 & Wayland)**: 
+   - **X11環境**: `xrandr`による画面回転と`xinput`によるタッチ座標変換行列（Coordinate Transformation Matrix）の書き換えを連動。
+   - **Wayland環境 (KDE Plasma)**: `kscreen-doctor`による画面回転を行い、KWinによるタッチ入力の自動マッピングを利用。セッションタイプを自動検知して切り替わります。
+2. **センサー値のスケーリング対応 (機種依存の解消)**:
+   - センサー the raw 値に `in_accel_scale` を適用した物理値（重力加速度 \(m/s^2\) 単位）を基準に傾き判定を行うため、加速度センサーの機種（VK164TやKionixなど）を問わず、同じ閾値（`2.5 m/s^2` = 約0.25G）で正確に動作します。
+3. **GUI・CLI両対応**: タッチで操作できるシンプルな画面と、物理ボタンやショートカットキーに割り当てて画面をトグル回転できるコマンドラインインターフェースを搭載しています。
 4. **自動画面回転 (センサー連動)**: 内蔵の加速度センサー（accel_3d）を検知し、本体を物理的に傾けるだけで画面とタッチ入力を自動回転させます。
+5. **センサーテスト機能 (`--test-sensor`)**:
+   - センサーから取得される生の数値、スケール後の物理値、および推定される傾き方向をリアルタイムで出力し、実機でのセンサー稼働テストを簡単に行えます。
 
 ---
 
@@ -55,9 +60,11 @@ chmod +x install.sh
 * **特定の方向に直接回転**
   ```bash
   ./screen_rotator.py --rotate normal
-  ./screen_rotator.py --rotate right
-  ./screen_rotator.py --rotate inverted
-  ./screen_rotator.py --rotate left
+  ```
+  *(その他: `right`, `inverted`, `left`)*
+* **センサーの動作確認 (リアルタイムモニター)**
+  ```bash
+  ./screen_rotator.py --test-sensor
   ```
 * **接続されているディスプレイとポインティングデバイスを一覧表示**
   ```bash
@@ -71,5 +78,5 @@ chmod +x install.sh
 1. ディストリビューションのシステム設定（例：MX Linuxなら「キーボードショートカット」、antiXなら「コントロールセンター」のキー設定）を開きます。
 2. 新規のショートカットを作成します。
 3. コマンドに本スクリプトのフルパスを指定し、`--rotate next` オプションを付けます。
-   * 例: `/home/uehara/Linux Dev/ScreenRotator/screen_rotator.py --rotate next`
+   * 例: `/home/uehara/Linux_Dev/ScreenRotator/screen_rotator.py --rotate next`
 4. タブレット側面の物理ボタン（ボリュームボタンや回転ロックボタンなど）またはキーボードの任意のキーを割り当てます。
